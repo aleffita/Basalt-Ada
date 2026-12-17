@@ -1,0 +1,71 @@
+﻿name: Qwenputer integer kernels by GPU
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwenputer-kernel-compile
+  cancel-in-progress: false
+
+jobs:
+  compile-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { family: T4, sm: 75 }
+          - { family: A100, sm: 80 }
+          - { family: L4, sm: 89 }
+          - { family: H100, sm: 90 }
+          - { family: G4, sm: 120 }
+    env:
+      CUDA_ARCH: ${{ matrix.sm }}
+      SOURCE_REVISION: 2746e68dc6e5c3f10e8f5e138d7d91ff83957ad2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: aleffita/collabosm
+          ref: ${{ env.SOURCE_REVISION }}
+          path: public-collabosm
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: '13.0.2'
+          cache-key: linux-qwenputer-kernel
+      - name: Compile standalone reference kernels and inspect device code
+        run: |
+          mkdir -p out
+          src=public-collabosm/src/collabosm/qwenputer_norma9/kernel.cu
+          test "$(git -C public-collabosm rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(git -C public-collabosm hash-object src/collabosm/qwenputer_norma9/kernel.cu)" = 4b6f720dfe8c599f276459c2dd909eada35ce9df
+          nvcc --list-gpu-code | grep -Fx "sm_${CUDA_ARCH}"
+          nvcc -O3 --cubin -arch "sm_${CUDA_ARCH}" "$src" -o "out/qwenputer-sm${CUDA_ARCH}.cubin"
+          cuobjdump --dump-sass "out/qwenputer-sm${CUDA_ARCH}.cubin" > out/kernel.sass
+          for fn in gdn_ram_step_zero_float systolic_carry_scan_int32 ternary_gate_forward_int32; do
+            grep -Eq "Function[[:space:]]*:[[:space:]]*$fn[[:space:]]*$" out/kernel.sass
+          done
+          if grep -E '[[:space:]](FADD|FADD32I|FFMA|FMUL|FMNMX|FSEL|FSET|FSETP|DADD|DFMA|DMUL|DSETP|HADD2|HFMA2|HMUL2|HMMA|MUFU|F2F|F2I|I2F)([.[:space:]]|$)' out/kernel.sass; then
+            echo 'Unexpected floating-point instruction in the standalone reference kernels'
+            exit 1
+          fi
+          {
+            printf 'source=%s\narchitecture=%s\nqualification=compile-and-static-inspection-only\n' "$SOURCE_REVISION" "$CUDA_ARCH"
+            nvcc --version
+          } > out/receipt.txt
+          (cd out && sha256sum *.cubin kernel.sass > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qwenputer-reference-sm${{ matrix.sm }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
